@@ -822,6 +822,7 @@ def test_mmh3_img_cswap():
         cswap_problems,
         mode_cycle,
         swap_problems,
+        swap_slots,
         vision_locked,
     )
 
@@ -831,11 +832,26 @@ def test_mmh3_img_cswap():
     scene = {'url': '/scene.png', 'id': None, 'role': '', 'mask': mask}
     char = {'url': '/char.png', 'id': None, 'role': ''}
     assert swap_problems([scene, char], v) == [] and cswap_problems([scene, char], v) == []
-    assert swap_problems([scene], v) == ['slot 2 needs the character (image)']
+    assert swap_problems([scene], v) == ['needs the character (image) in a slot after slot 1']
     vid = dict(scene, url='/clip.mp4')
     assert swap_problems([vid, char], v) == ['slot 1 needs the scene (image)']
-    extra = [scene, char, dict(char, url='/x.png')]
-    assert swap_problems(extra, v) == ['slot 3 must be empty (2 images only)']
+    # t227: character = next filled slot after slot 1, filled slots behind it are ignored
+    none = {'url': None, 'id': None, 'role': ''}
+    assert swap_problems([scene, char, dict(char, url='/x.mp4')], v) == []
+    assert swap_slots([scene, char, char], v) == (0, 1)
+    late = [scene, none, none, char, dict(char, url='/x.png', role='spare')]
+    assert swap_slots(late, v) == (0, 3) and swap_slots([scene], v) == (0,)
+    assert swap_problems(late, v) == [] and cswap_problems(late, v) == []
+    assert swap_problems([scene, none, vid], v) == ['slot 3 needs the character (image)']
+    assert swap_slots(late, 'img-fsw-novis') == (0, 1) and swap_slots(late, 'ref') == ()
+    assert swap_problems(late, 'img-fsw-novis') == [
+        'slot 2 needs the reference head (image)',
+        'slot 4, 5 must be empty (2 images only)',
+    ]
+    pl = refdef_payload(late, v, 'hint', '')
+    assert [r['slot'] for r in pl['refs'] if r['url']] == [1, 4, 5]
+    assert [pl['refs'][i]['role'] for i in (0, 3, 4)] == [*CSWAP_DEFAULT_ROLES, 'spare']
+    assert pl['refs'][1]['role'] == '' and 'use' not in pl['refs'][3]
     # no mask: the target must be named by slot 1's own role or the hint text
     bare = {k: x for k, x in scene.items() if k != 'mask'}
     assert cswap_problems([bare, char], v, '') == [
@@ -845,9 +861,8 @@ def test_mmh3_img_cswap():
     assert cswap_problems([dict(bare, role='the man left'), char], v, '') == []
     assert cswap_problems([bare, char], 'img-fsw-novis', '') == []
     assert cswap_problems([dict(bare, url=None), char], v, '') == []  # swap_problems' job
-    # vision locked on slots 1 + 2, free from slot 3 on
-    assert vision_locked(0, v) and vision_locked(1, v) and not vision_locked(2, v)
-    assert 'vision' not in mode_cycle(0, v) and 'vision' not in mode_cycle(1, v)
+    # vision locked on every slot (t227: any slot after slot 1 may be the character)
+    assert all(vision_locked(i, v) and 'vision' not in mode_cycle(i, v) for i in range(10))
     # payload: default roles for empty ones, own roles verbatim, both masks ship
     char_m = dict(char, mask=dict(mask, url='/m2.png'))
     p = refdef_payload([scene, char_m], v, 'hint', '')

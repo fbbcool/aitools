@@ -43,11 +43,12 @@ def test_resolve_clip_by_temp_id(tmp_path, monkeypatch):
 
 
 def test_resolve_clip_never_picks_merge_outputs(tmp_path, monkeypatch):
-    """Board task 184: a renamed master beats newer vid_merge_* / chain_* outputs."""
+    """Board task 184: a renamed master beats newer vid-merge_* / vid_merge_* / chain_* outputs."""
     import os
 
     master = tmp_path / '001-fbbcool_temp_tgbxm_00001_.mkv'
-    derived = [tmp_path / n for n in ('vid_merge_tgbxm_rjjow.mp4', 'chain_tgbxm_oigin.mkv')]
+    names = ('vid-merge_tgbxm_abcde.mp4', 'vid_merge_tgbxm_rjjow.mp4', 'chain_tgbxm_oigin.mkv')
+    derived = [tmp_path / n for n in names]
     for i, f in enumerate([master, *derived]):
         f.write_bytes(b'x')
         os.utime(f, (1000 + i, 1000 + i))  # derived outputs are newer

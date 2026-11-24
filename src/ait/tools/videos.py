@@ -193,7 +193,8 @@ def _temp_id(path: Path) -> str | None:
 
 
 # join / merge outputs: never a chain anchor, even when they carry a temp id
-_DERIVED_PREFIXES: Final = ('vid_merge_', 'chain_')
+# ('vid-merge_' = /vid-merge outputs since the rename, 'vid_merge_' = older files)
+_DERIVED_PREFIXES: Final = ('vid-merge_', 'vid_merge_', 'chain_')
 _ID_TOKEN_RE: Final = re.compile(r'(?<![a-z0-9])([a-z0-9]{5})(?![a-z0-9])')
 
 
@@ -248,8 +249,8 @@ def resolve_clip(url: str | Path, search_dirs: tuple[Path, ...] | None = None) -
     exact file name in `search_dirs` (default: 000_comfy, comfy3 temp / output),
     else the master carrying its 5-char temp id as a name token (misw renames
     e.g. ``fbbcool_temp_jrfjs_00001_.mkv`` → ``001-fbbcool_temp_jrfjs_00001_.mkv``
-    or ``chain2_post_jrfjs.mkv``). Join / merge outputs (``vid_merge_*``,
-    ``chain_*``, anything without embedded metadata) never qualify (board task
+    or ``chain2_post_jrfjs.mkv``). Join / merge outputs (``vid-merge_*``,
+    ``vid_merge_*``, ``chain_*``, anything without embedded metadata) never qualify (board task
     184). Raises FileNotFoundError when nothing qualifies, ValueError when
     distinct masters do.
     """
@@ -283,7 +284,7 @@ def anchor_master(url: str | Path, search_dirs: tuple[Path, ...] | None = None) 
     """The chain anchor to deploy for ``url``: the clip itself when it carries
     its enhancer payload, else the FbbcoolSaveVideo master it derives from —
     looked up by a 5-char temp id in its name (``fbbcool_temp_xxxxx_`` or a
-    5-char token, e.g. ``vid_merge_tgbxm_okhiy.mp4`` → the tgbxm master, also
+    5-char token, e.g. ``vid-merge_tgbxm_okhiy.mp4`` → the tgbxm master, also
     when renamed to ``001-fbbcool_temp_tgbxm_00001_.mkv``) in its own dir +
     `search_dirs`. None when no such master exists (the enhancer could inherit
     no refs); ValueError when several do (e.g. a merge of anchor + post)."""

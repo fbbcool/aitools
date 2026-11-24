@@ -51,8 +51,9 @@ What deploy writes depends on the tab's mode:
     verb picks the engine of the ``prompts_img`` entry the enhancer writes — qwen21
     (``ref-img``, t187) or MiniMax H3 Image (``ref-img-h3``, t204). No size control here.
     ``mmh3-img-cswap`` = MiniMax H3 Image character swap (``SWAP_VERBS``, FEATURE t216):
-    slot 1 = scene + 🎭 mask of the person to replace, slot 2 = character (mask
-    optional, t198 crop), both stills; slot 1 without a mask needs a role or hint
+    slot 1 = scene + 🎭 mask of the person to replace, the next active (✅ + filled)
+    slot after it = character (t227; mask optional, t198 crop; filled slots behind
+    it are ignored), both stills; slot 1 without a mask needs a role or hint
     text naming the target (``cswap_problems``); empty roles deploy as
     ``CSWAP_DEFAULT_ROLES``. Routing to the ``prompts_img`` entry is the enhancer's.
     ``ref`` = the slots are MiniMax H3 ref2va picture references
@@ -274,8 +275,9 @@ PIN_CONFLICT: Final = {
 # stills, nothing else. The enhancer writes a ``head_swap:`` prompt_qwen21 into
 # prompts_inp without vision — from the roles (optional) + hint alone.
 # ``mmh3-img-cswap`` (FEATURE t216, agent-comfy workflows/mmh3-img-cswap.json) = MiniMax
-# H3 Image character swap, same 2-still slot rules: slot 1 = scene (<Picture 1>) + 🎭
-# mask of the person to replace, slot 2 = character (<Picture 2>, mask optional).
+# H3 Image character swap, 2 stills: slot 1 = scene (<Picture 1>) + 🎭 mask of the
+# person to replace, the next active slot after it (t227, ``swap_slots``) = character
+# (<Picture 2>, mask optional); filled slots behind the character are ignored.
 SWAP_VERBS: Final = ('img-fsw-novis', 'mmh3-img-cswap')
 CSWAP_VERBS: Final = ('mmh3-img-cswap',)
 # empty swap roles = the default swap semantics (slot 1 head/face replaced by slot 2's),
@@ -962,12 +964,39 @@ def ref_budget_problems(
     return probs
 
 
+def swap_slots(slots: list[dict], verb: str) -> tuple[int, ...]:
+    """0-based slots a swap verb uses, in ``SWAP_ROLES`` order (else ``()``):
+    img-fsw-novis = slots 1 + 2; mmh3-img-cswap (t227) = slot 1 + the next filled
+    slot after it (disabled slots arrive blanked) — just slot 1 when there is none."""
+    if verb not in SWAP_VERBS:
+        return ()
+    if verb not in CSWAP_VERBS:
+        return (0, 1)
+    char = next((i for i, s in enumerate(slots[:N_SLOTS]) if i and s.get('url')), None)
+    return (0,) if char is None else (0, char)
+
+
 def swap_problems(slots: list[dict], verb: str) -> list[str]:
-    """Why a head-swap instruction can't deploy: slot 1 = target image, slot 2 =
-    reference head image, slots 3+ empty (the workflow takes exactly 2 images)."""
+    """Why a swap instruction can't deploy. img-fsw-novis: slot 1 = target image,
+    slot 2 = reference head image, slots 3+ empty (the workflow takes exactly 2
+    images). mmh3-img-cswap (t227): slot 1 = scene image, the next filled slot =
+    character image; filled slots behind it are ignored."""
     if verb not in SWAP_VERBS:
         return []
     slots = (list(slots) + empty_slots())[:N_SLOTS]
+    if verb in CSWAP_VERBS:
+        scene, char = SWAP_SLOT_NAMES[verb]
+        used = swap_slots(slots, verb)
+        probs = (
+            []
+            if media_kind(slots[0].get('url')) == 'image'
+            else [f'slot 1 needs the {scene} (image)']
+        )
+        if len(used) < 2:
+            probs.append(f'needs the {char} (image) in a slot after slot 1')
+        elif media_kind(slots[used[1]].get('url')) != 'image':
+            probs.append(f'slot {used[1] + 1} needs the {char} (image)')
+        return probs
     probs = [
         f'slot {i + 1} needs the {what} (image)'
         for i, what in enumerate(SWAP_SLOT_NAMES[verb])
@@ -1085,6 +1114,8 @@ def vision_locked(i: int, verb: str) -> bool:
     """Slot ``i`` (0-based) is one the verb needs as pixels (t189 D2): the swap's
     target + new face, the pre-/post-vid anchor, the inpaint edit image, the
     pickup render (the last two per xlasmos' contract reply)."""
+    if verb in CSWAP_VERBS:
+        return True  # t227: any slot after slot 1 may be the character
     if verb in SWAP_VERBS:
         return i < 2
     return i == 0 and verb in (*CONTINUE_VERBS, *VISION_LOCK_SLOT1)
@@ -1394,12 +1425,12 @@ def tint_mask(im: Image.Image, url: str | None, mask: dict | None = None) -> Ima
     return Image.composite(over, im, m.point(lambda v: v * 45 // 100))
 
 
-def _instruction_role(slot: dict, i: int, verb: str) -> str:
-    """A slot's role as deployed: stripped; an empty swap-verb role (slot 1 / 2)
-    falls back to ``SWAP_DEFAULT_ROLES``."""
+def _instruction_role(slot: dict, i: int, verb: str, used: tuple[int, ...] = (0, 1)) -> str:
+    """A slot's role as deployed: stripped; an empty role of a slot the swap verb
+    uses (``swap_slots``) falls back to its ``SWAP_ROLES`` default."""
     role = (slot.get('role') or '').strip()
-    if not role and verb in SWAP_VERBS and i < len(SWAP_ROLES[verb]) and slot.get('url'):
-        return SWAP_ROLES[verb][i]
+    if not role and verb in SWAP_VERBS and i in used and slot.get('url'):
+        return SWAP_ROLES[verb][used.index(i)]
     return role
 
 
@@ -1473,6 +1504,7 @@ def refdef_payload(
     their ``use`` switch — the enhancer inherits only ``use: true`` ones. An image /
     video ref carries ``size: {w, h}`` when its file is readable (t212: the
     workflows' ``set ratio`` auto snaps slot 1 to square / portrait / landscape)."""
+    used = swap_slots(slots, verb)
     payload: dict[str, Any] = {
         'schema_id': SCHEMA_REFDEF,
         'verb': verb if verb in VERBS else VERBS[0],
@@ -1481,7 +1513,7 @@ def refdef_payload(
                 'slot': i + 1,
                 'url': s.get('url') or None,
                 'id': s.get('id') or None,
-                'role': _instruction_role(s, i, verb),
+                'role': _instruction_role(s, i, verb, used),
                 'media': media_kind(s.get('url')),
                 # t212: frame size for the workflows' set ratio auto (metadata, P01)
                 **({'size': sz} if (sz := media_size(s.get('url'))) else {}),
@@ -2820,7 +2852,8 @@ class RefdefTab:
             msg += f' · vision ignored: slot {", ".join(map(str, vis_off))}'
         note = trigger_enhancer() if auto else 'auto-trigger off'
         if verb in SWAP_VERBS:  # deploy toast like inp-qfix
-            dflt = [r['slot'] for r in payload['refs'][:2] if r['role'] in SWAP_ROLES[verb]]
+            refs = payload['refs']
+            dflt = [i + 1 for i in swap_slots(slots, verb) if refs[i]['role'] in SWAP_ROLES[verb]]
             roles = f'default roles: slot {", ".join(map(str, dflt))}' if dflt else 'own roles'
             gr.Success(f'{verb} deployed: {roles} · {note}', duration=QFIX_TOAST_OK_S)
         print(f'[refdef_tab:info] deploy {verb}: {note}')
