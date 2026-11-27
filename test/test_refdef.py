@@ -1,3 +1,4 @@
+import pytest
 import json
 
 from aidb.app.tab_refdef import (
@@ -1921,3 +1922,52 @@ def test_slot_role_write(monkeypatch, tmp_path):
     assert tab._on_role_write(2, str(jpg), 'x') == 'slot 3: role unsupported for .jpg'
     assert jpg.read_bytes() == before
     assert tab._on_role_write(2, 'https://h/x.png', 'x') == 'slot 3: role unsupported for .png'
+
+
+def test_deploy_refuses_missing_file(monkeypatch, tmp_path):
+    """a local slot file that's gone (unmounted disk) refuses deploy / update with
+    a toast instead of crashing in the mask sha; http urls aren't checked."""
+    from aidb.app import tab_refdef
+
+    toasts, clip = [], {}
+    monkeypatch.setattr(tab_refdef.gr, 'Warning', lambda m, duration=None: toasts.append(m))
+    monkeypatch.setattr(tab_refdef, 'clip_copy', lambda t: clip.update(v=t))
+    ok = tmp_path / 'ok.jpg'
+    ok.write_bytes(b'x')
+    gone = str(tmp_path / 'gone' / '0018.jpg')
+    urls = [str(ok), gone, 'https://x/y.jpg', None]
+    assert tab_refdef.missing_files(urls) == ['slot 2: 0018.jpg']
+    tab = tab_refdef.RefdefTab.__new__(tab_refdef.RefdefTab)
+    monkeypatch.setattr(tab, '_slots_from_ui', lambda *a: pytest.fail('must not build slots'))
+    rr = [str(ok), 'scene', gone, 'face']
+    msg = tab._on_deploy(None, 'ref', 'hint', False, '', [], [], None, *rr)
+    assert msg == 'NOT deployed: `ref` — file missing: slot 2: 0018.jpg' and 'v' not in clip
+    assert msg.startswith(tab_refdef.DEPLOY_FAIL)
+    assert tab._on_update(None, 'ref', [], *rr) == 'NOT updated: file missing: slot 2: 0018.jpg'
+    assert toasts == [
+        'ref: file missing — slot 2: 0018.jpg',
+        'update: file missing — slot 2: 0018.jpg',
+    ]
+
+
+def test_media_na_preview(tmp_path):
+    """media that can't be loaded (gone / unreadable) → media_ok False + the n/a
+    preview card; empty / http / readable media stay ok."""
+    from PIL import Image
+
+    from aidb.app.tab_refdef import NA_BG, PREVIEW_SIZE, RefdefTab, media_ok
+
+    ok = tmp_path / 'ok.jpg'
+    Image.new('RGB', (40, 30), (200, 10, 10)).save(ok)
+    bad = tmp_path / 'bad.png'
+    bad.write_bytes(b'not a png')
+    gone = str(tmp_path / 'gone' / '0018.jpg')
+    assert media_ok(None) and media_ok('') and media_ok('https://x/y.jpg') and media_ok(str(ok))
+    assert not media_ok(gone) and not media_ok(str(bad))
+    assert not media_ok(str(tmp_path / 'gone.mp4'))
+    for url in (gone, str(bad), str(tmp_path / 'gone.mp4'), str(tmp_path / 'gone.wav')):
+        im = RefdefTab._preview(url)
+        assert isinstance(im, Image.Image) and im.width == PREVIEW_SIZE, url
+        assert im.getpixel((PREVIEW_SIZE // 2, 20)) == NA_BG  # the red n/a card
+    assert RefdefTab._preview(str(ok)).getpixel((20, 15))[0] > 150  # real image (red)
+    assert RefdefTab._preview(None) is None

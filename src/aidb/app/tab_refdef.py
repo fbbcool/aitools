@@ -185,7 +185,7 @@ import av
 import gradio as gr
 import numpy as np
 import pyperclip
-from PIL import Image, ImageChops, ImageDraw, ImageOps, PngImagePlugin
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, PngImagePlugin
 from scipy.spatial import ConvexHull, QhullError
 
 from ait.tools.files import (
@@ -876,6 +876,71 @@ def media_size(url: str | None) -> dict | None:
     except Exception:
         return None
     return {'w': int(w), 'h': int(h)} if w and h else None
+
+
+def media_ok(url: str | None) -> bool:
+    """A slot's media can be loaded: empty and http count as ok; a local file must
+    exist, and an image must open (header only). False → the slot shows the n/a
+    preview and switches itself off (🚫)."""
+    if not url or url.startswith(('http://', 'https://')):
+        return True
+    if not Path(url).is_file():
+        return False
+    if media_kind(url) != 'image':
+        return True
+    try:
+        with Image.open(url):
+            return True
+    except Exception:  # noqa: BLE001 - unreadable image
+        return False
+
+
+NA_BG: Final = (60, 12, 12)  # n/a slot preview ground (dark red)
+
+
+def na_preview(url: str) -> Image.Image:
+    """Slot preview of media that couldn't be loaded: red 'n/a' card (dark red
+    ground, red frame + cross) with the file name."""
+    w, h = PREVIEW_SIZE, PREVIEW_SIZE * 2 // 3
+    im = Image.new('RGB', (w, h), NA_BG)
+    draw = ImageDraw.Draw(im)
+    red, b = (220, 40, 40), max(6, h // 40)
+    draw.line([(0, 0), (w, h)], fill=(110, 24, 24), width=b)
+    draw.line([(0, h), (w, 0)], fill=(110, 24, 24), width=b)
+    draw.rectangle((b // 2, b // 2, w - 1 - b // 2, h - 1 - b // 2), outline=red, width=b)
+    font = ImageFont.load_default(size=h // 4)
+    draw.text(
+        (w // 2, h // 2),
+        'n/a',
+        fill=(255, 70, 70),
+        font=font,
+        anchor='mm',
+        stroke_width=b,
+        stroke_fill=NA_BG,
+    )
+    name = Path(url).name or url
+    small = ImageFont.load_default(size=max(14, h // 22))
+    draw.text(
+        (w // 2, h - h // 8),
+        name[-60:],
+        fill=(255, 190, 190),
+        font=small,
+        anchor='mm',
+        stroke_width=3,
+        stroke_fill=NA_BG,
+    )
+    return im
+
+
+def missing_files(urls: list[str | None]) -> list[str]:
+    """``slot N: <name>`` per local slot url whose file is gone (unmounted disk,
+    moved / deleted file) — deploy / update refuse those instead of crashing in
+    the mask sha (``file_sha``) or the payload build. http urls aren't checked."""
+    return [
+        f'slot {i + 1}: {Path(u).name}'
+        for i, u in enumerate(urls)
+        if u and not u.startswith(('http://', 'https://')) and not Path(u).is_file()
+    ]
 
 
 def missing_roles(slots: list[dict], verb: str) -> list[int]:
@@ -2074,16 +2139,18 @@ class RefdefTab:
             return None
         if url.startswith(('http://', 'https://')):
             return url
+        if media_kind(url) and not Path(url).is_file():  # gone (unmounted disk, moved)
+            return na_preview(url)
         if is_aud(url):
-            return RefdefTab._waveform(url)
+            return RefdefTab._waveform(url) or na_preview(url)
         if is_vid(url):
             frame = ref_frame(url, 'first')
             if frame is None:
-                return None
+                return na_preview(url)
             im = frame.convert('RGB')
             im.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE))
             return RefdefTab._mark_clip(im)
-        if not (is_img(url) and Path(url).is_file()):
+        if not is_img(url):
             return None
         try:
             with Image.open(url) as src:
@@ -2091,8 +2158,8 @@ class RefdefTab:
                 im = ImageOps.exif_transpose(src).convert('RGB')
             im.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE))
             return tint_mask(im, url, mask) if mask_on else im
-        except Exception:  # noqa: BLE001 - unreadable file -> empty slot preview
-            return None
+        except Exception:  # noqa: BLE001 - unreadable file -> n/a slot preview
+            return na_preview(url)
 
     @staticmethod
     def _waveform(url: str) -> Image.Image | None:
@@ -2725,6 +2792,10 @@ class RefdefTab:
         sw = {'slot_on': doc.get('slot_on'), 'mask_on': doc.get('mask_on')}
         return [*self._load_snap(snap), msg, {'pos': None, 'draft': draft, 'dpos': new}, sw]
 
+    def _missing_files(self, refs_roles: list[str]) -> list[str]:
+        """``missing_files`` of the UI's (ref, role, …) slot pairs."""
+        return missing_files([self.resolve_ref(r)[0] for r in refs_roles[0 : 2 * N_SLOTS : 2]])
+
     def _slots_from_ui(
         self,
         refs_roles: list[str],
@@ -2762,6 +2833,9 @@ class RefdefTab:
     ):
         """``auto`` = the *auto trigger enhancer* checkbox (types ``/refdef``);
         ``run`` = the ``auto`` toggle (t211: the enhancer queues the verb's workflow)."""
+        if gone := self._missing_files(list(refs_roles)):
+            gr.Warning(f'{verb}: file missing — {"; ".join(gone)}', duration=QFIX_TOAST_WARN_S)
+            return f'{DEPLOY_FAIL}: `{verb}` — file missing: {"; ".join(gone)}'
         slots = self._slots_from_ui(list(refs_roles), mask_on, vision)
         if self._is_enh(state):
             refs = [refs_roles[2 * i] for i in range(N_SLOTS)]
@@ -2949,6 +3023,9 @@ class RefdefTab:
     def _on_update(self, state: dict | None, verb: str | None, mask_on: list[bool], *refs_roles):
         """Rewrite the CURRENT clipspace's reference urls from the slots —
         script only, never triggers the enhancer."""
+        if gone := self._missing_files(list(refs_roles)):
+            gr.Warning(f'update: file missing — {"; ".join(gone)}', duration=QFIX_TOAST_WARN_S)
+            return f'NOT updated: file missing: {"; ".join(gone)}'
         slots = self._slots_from_ui(list(refs_roles), mask_on)
         view = state['view'] if self._is_enh(state) else None  # type: ignore[index]
         res = update_payload(pyperclip.paste(), slots, view, verb)
@@ -3380,12 +3457,21 @@ class RefdefTab:
                     gr.update(elem_classes=[] if on else ['refdef-slot-off']),
                 )
 
-            def switches(sw, vision_on, vb):
-                """``on_outs`` for the ✅/🚫 + 🟥/⬜ switches ``sw`` (None = all on)."""
+            def loadable(rr):  # per slot: its media can be loaded (else n/a → 🚫)
+                return [media_ok(self.resolve_ref(r)[0] if r else None) for r in rr[:N_SLOTS]]
+
+            def switches(sw, vision_on, vb, *rr):
+                """``on_outs`` for the ✅/🚫 + 🟥/⬜ switches ``sw`` (None = all on);
+                slots whose media can't be loaded (``rr`` = the slot refs) go 🚫."""
                 if sw == SW_KEEP:  # nothing was loaded
                     return [gr.update()] * len(on_outs)
                 pad = [True] * N_SLOTS
                 s_on = [bool(v) for v in (list((sw or {}).get('slot_on') or []) + pad)[:N_SLOTS]]
+                if na := [i for i, ok in enumerate(loadable(rr)) if not ok]:
+                    for i in na:
+                        s_on[i] = False
+                    where = ', '.join(str(i + 1) for i in na)
+                    gr.Warning(f'slot {where}: media n/a → off', duration=QFIX_TOAST_WARN_S)
                 m_on = [bool(v) for v in (list((sw or {}).get('mask_on') or []) + pad)[:N_SLOTS]]
                 vis = [slot_vis(o) for o in s_on]
                 return [
@@ -3397,18 +3483,20 @@ class RefdefTab:
                     *vis_btns(vision_on, vb),
                 ]
 
-            def all_on(vision_on, vb):
-                return switches(None, vision_on, vb)
+            def all_on(vision_on, vb, *rr):
+                return switches(None, vision_on, vb, *rr)
 
             def slot_toggle(i, on):
                 on = list(on)
                 on[i] = not on[i]
                 return on, *slot_vis(on[i])
 
-            def slot_enable(i, on):
+            def slot_enable(i, on, ref):  # new slot content: on, unless it can't be loaded
                 on = list(on)
-                on[i] = True
-                return on, *slot_vis(True)
+                on[i] = loadable([ref])[0]
+                if not on[i]:
+                    gr.Warning(f'slot {i + 1}: media n/a → off', duration=QFIX_TOAST_WARN_S)
+                return on, *slot_vis(on[i])
 
             def mask_btn_vals(on):
                 return [gr.update(value=MASK_ICON_ON if o else MASK_ICON_OFF) for o in on]
@@ -3426,17 +3514,17 @@ class RefdefTab:
 
             pull_btn.click(pull, [hist, state, *refs], [*load_outs, status, hist]).then(
                 hist_refresh, [hist, cat], [hist_md]
-            ).then(dhist_refresh, [hist], [dhist_md]).then(all_on, [vision, verb], on_outs)
+            ).then(dhist_refresh, [hist], [dhist_md]).then(all_on, [vision, verb, *refs], on_outs)
             pickup_btn.click(self._on_pickup, [], [*load_outs, status, hist, dsw, pend]).success(
                 hist_refresh, [hist, cat], [hist_md]
             ).success(dhist_refresh, [hist], [dhist_md]).success(
-                switches, [dsw, vision, verb], on_outs
+                switches, [dsw, vision, verb, *refs], on_outs
             )
             reset_btn.click(
                 lambda: [*self._on_reset(), cur_hist], [], [*load_outs, status, hist]
             ).then(hist_refresh, [hist, cat], [hist_md]).then(
                 dhist_refresh, [hist], [dhist_md]
-            ).then(all_on, [vision, verb], on_outs)
+            ).then(all_on, [vision, verb, *refs], on_outs)
             prompt_dd.input(self._on_prompt_pick, [prompt_dd], [text, p_name, p_cat, p_models])
             p_add.click(self._on_prompt_add, [p_name, p_cat, p_models, text], [prompt_dd])
             p_del.click(self._on_prompt_del, [prompt_dd], [prompt_dd])
@@ -3444,24 +3532,26 @@ class RefdefTab:
                 dhist_refresh, [hist], [dhist_md]
             )
             del_btn.click(self._on_del, [hist, cat], [*load_outs, status, hist, hist_md, cat]).then(
-                all_on, [vision, verb], on_outs
+                all_on, [vision, verb, *refs], on_outs
             )
             cat.input(self._on_cat, [hist, cat], [*load_outs, status, hist, hist_md]).then(
                 dhist_refresh, [hist], [dhist_md]
-            ).then(all_on, [vision, verb], on_outs)
+            ).then(all_on, [vision, verb, *refs], on_outs)
             view.input(
                 lambda st, v, m, so, *rr: self._on_view(
                     st, v, m, *disable_slots(list(rr), so)[::2]
                 ),
                 [state, view, mask_on, slot_on, *refs_roles],
                 [*load_outs, status],
-            ).then(all_on, [vision, verb], on_outs)
+            ).then(all_on, [vision, verb, *refs], on_outs)
             for btn, step in ((prev_btn, -1), (next_btn, 1)):
                 btn.click(
                     lambda h, c, *a, step=step: self._on_hist(h, step, c, *a),
                     [hist, cat, *snap_ins],
                     [*load_outs, status, hist, hist_md],
-                ).then(dhist_refresh, [hist], [dhist_md]).then(all_on, [vision, verb], on_outs)
+                ).then(dhist_refresh, [hist], [dhist_md]).then(
+                    all_on, [vision, verb, *refs], on_outs
+                )
             for btn, step in ((dprev_btn, -1), (dnext_btn, 1)):
                 btn.click(
                     lambda h, *a, step=step: self._on_dhist(h, step, *a),
@@ -3469,13 +3559,15 @@ class RefdefTab:
                     [*load_outs, status, hist, dsw],
                 ).then(hist_refresh, [hist, cat], [hist_md]).then(
                     dhist_refresh, [hist], [dhist_md]
-                ).then(switches, [dsw, vision, verb], on_outs)
+                ).then(switches, [dsw, vision, verb, *refs], on_outs)
             for i, (img, ref, clear) in enumerate(zip(imgs, refs, clears, strict=True)):
                 # role stays: in enhancer mode it is payload-owned
                 clear.click(lambda: (None, ''), [], [img, ref]).then(
                     lambda on, i=i: one_on(i, on), [mask_on], [mask_on, mask_tgls[i]]
                 ).then(
-                    lambda on, i=i: slot_enable(i, on), [slot_on], [slot_on, slot_tgls[i], img]
+                    lambda on, r, i=i: slot_enable(i, on, r),
+                    [slot_on, ref],
+                    [slot_on, slot_tgls[i], img],
                 ).then(
                     lambda v, vb, i=i: vis_reset(i, v, vb), [vision, verb], [vision, vis_tgls[i]]
                 )
@@ -3483,7 +3575,9 @@ class RefdefTab:
                 slot_pull.click(self._on_slot_pull, [state], [img, ref, roles[i]]).then(
                     lambda on, i=i: one_on(i, on), [mask_on], [mask_on, mask_tgls[i]]
                 ).then(
-                    lambda on, i=i: slot_enable(i, on), [slot_on], [slot_on, slot_tgls[i], img]
+                    lambda on, r, i=i: slot_enable(i, on, r),
+                    [slot_on, ref],
+                    [slot_on, slot_tgls[i], img],
                 ).then(
                     lambda v, vb, i=i: vis_reset(i, v, vb), [vision, verb], [vision, vis_tgls[i]]
                 )
