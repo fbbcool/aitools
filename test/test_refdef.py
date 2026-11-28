@@ -1971,3 +1971,22 @@ def test_media_na_preview(tmp_path):
         assert im.getpixel((PREVIEW_SIZE // 2, 20)) == NA_BG  # the red n/a card
     assert RefdefTab._preview(str(ok)).getpixel((20, 15))[0] > 150  # real image (red)
     assert RefdefTab._preview(None) is None
+
+
+def test_slot_url_copy(monkeypatch, tmp_path):
+    """t233: 🔗 copies the slot's resolved url; an empty slot only toasts."""
+    from aidb.app import tab_refdef
+
+    toasts, clip = [], []
+    monkeypatch.setattr(tab_refdef.gr, 'Info', lambda m, duration=None: toasts.append(m))
+    monkeypatch.setattr(tab_refdef, 'clip_copy', lambda t: clip.append(t))
+    tab = tab_refdef.RefdefTab.__new__(tab_refdef.RefdefTab)
+    tab._verbose = 0
+    monkeypatch.setattr(tab, '_id_from_path', lambda p: None)
+    f = tmp_path / 'a b.png'
+    tab._on_url_copy(0, f'file://{tmp_path}/a%20b.png')
+    assert clip == [str(f)] and toasts[-1] == 'slot 1 url copied'
+    tab._on_url_copy(3, 'https://h/x.png')
+    assert clip[-1] == 'https://h/x.png' and toasts[-1] == 'slot 4 url copied'
+    tab._on_url_copy(4, '  ')
+    assert len(clip) == 2 and toasts[-1] == 'slot 5 is empty'

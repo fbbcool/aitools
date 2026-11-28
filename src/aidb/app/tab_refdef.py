@@ -3172,6 +3172,16 @@ class RefdefTab:
         gr.Info(f'slot {i + 1}: role saved', duration=1)
         return f'slot {i + 1}: role saved → {Path(url).name}'
 
+    def _on_url_copy(self, i: int, ref: str | None) -> None:
+        """🔗 slot ``i``'s url (as it deploys) → clipboard (t233); an empty slot
+        leaves the clipboard untouched."""
+        url, _ = self.resolve_ref(ref)
+        if not url:
+            gr.Info(f'slot {i + 1} is empty', duration=1)
+            return
+        clip_copy(url)
+        gr.Info(f'slot {i + 1} url copied', duration=1)
+
     def build(self) -> None:
         with gr.Tab('refdef', elem_id='refdef_tab'):
             state = gr.State(None)  # parse_payload() result of a loaded save / deploy-history entry
@@ -3248,7 +3258,7 @@ class RefdefTab:
             # input is the clipspace only: images are display-only, the slot
             # ref (img id or url) rides in a per-slot State
             imgs, refs, roles, slot_pulls, clears = [], [], [], [], []
-            mask_tgls, mask_clrs, role_wrs = [], [], []
+            mask_tgls, mask_clrs, role_wrs, url_cps = [], [], [], []
             mask_on = gr.State([True] * N_SLOTS)  # per-slot masking switch (🟥/⬜)
             slot_on = gr.State([True] * N_SLOTS)  # per-slot enable switch (✅/🚫)
             slot_tgls = []
@@ -3282,6 +3292,9 @@ class RefdefTab:
                         )
                     )
                     slot_pulls.append(gr.Button('⟲', scale=0, min_width=40))
+                    url_cps.append(
+                        gr.Button('🔗', scale=0, min_width=40, elem_classes=['refdef-url-copy'])
+                    )
                     clears.append(gr.Button('✕', scale=0, min_width=40))
                     mask_tgls.append(gr.Button(MASK_ICON_ON, scale=0, min_width=40))
                     mask_clrs.append(gr.Button('🧽', scale=0, min_width=40))
@@ -3608,6 +3621,10 @@ class RefdefTab:
                     [status],
                     show_progress='hidden',
                 )
+            for i, cp in enumerate(url_cps):
+                cp.click(
+                    lambda r, i=i: self._on_url_copy(i, r), [refs[i]], None, show_progress='hidden'
+                )
             for i, img in enumerate(imgs):
                 img.select(
                     lambda r, i=i: self._on_mask_open(i, r),
@@ -3754,6 +3771,9 @@ REFDEF_HEAD = r"""
 new MutationObserver(() => {
   document.querySelectorAll('.refdef-role-write').forEach(b => {
     if (!b.title) b.title = 'write role to file';
+  });
+  document.querySelectorAll('.refdef-url-copy').forEach(b => {  // t233
+    if (!b.title) b.title = 'copy slot url';
   });
 }).observe(document.documentElement, {childList: true, subtree: true});
 document.addEventListener('keydown', (e) => {
